@@ -38,6 +38,9 @@ func (r *RAID0Controller) Write(data []byte, offset int) error {
 	if offset < 0 {
 		return fmt.Errorf("write offset must be non-negative")
 	}
+	if failed := failedDisks(r.disks); len(failed) > 0 {
+		return fmt.Errorf("RAID0: cannot write with failed disks (%v)", failed)
+	}
 
 	currentLogicalByteOffset := offset
 	dataToWriteIndex := 0
@@ -47,10 +50,10 @@ func (r *RAID0Controller) Write(data []byte, offset int) error {
 		diskIndex := currentAbsoluteStripeIdx % len(r.disks)
 		chunkIndexInDisk := currentAbsoluteStripeIdx / len(r.disks)
 
-		// Ensure disk has enough pre-allocated chunks to write into, or extend it.
-		// If writing into a new stripe, or extending existing ones.
-		for chunkIndexInDisk >= len(r.disks[diskIndex].Data) {
-			r.disks[diskIndex].Data = append(r.disks[diskIndex].Data, make([]byte, r.stripeSz))
+		// Extend every disk, not just the target, so that a chunk that was never
+		// written reads as zeros instead of looking like a failed disk.
+		for _, disk := range r.disks {
+			disk.grow(chunkIndexInDisk+1, r.stripeSz)
 		}
 
 		// Calculate the start and end offsets within the current stripe chunk
@@ -96,9 +99,7 @@ func (r *RAID0Controller) Read(start, length int) ([]byte, error) {
 	// Chunks lost to a failure are detected in the read loop below.
 	maxDiskStripeCount := 0
 	for _, disk := range r.disks {
-		if len(disk.Data) > maxDiskStripeCount {
-			maxDiskStripeCount = len(disk.Data)
-		}
+		maxDiskStripeCount = max(maxDiskStripeCount, disk.rows)
 	}
 	maxWrittenLogicalOffset := maxDiskStripeCount * len(r.disks) * r.stripeSz
 
@@ -158,7 +159,7 @@ func (r *RAID0Controller) ClearDisk(index int) error {
 	if index < 0 || index >= len(r.disks) {
 		return fmt.Errorf("invalid disk index: %d, out of bounds for %d disks", index, len(r.disks))
 	}
-	r.disks[index].Data = [][]byte{}
+	r.disks[index].fail()
 	logrus.Infof("[RAID0] Disk %d has been cleared (simulating failure).", index)
 	return nil
 }

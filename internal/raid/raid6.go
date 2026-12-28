@@ -64,6 +64,9 @@ func (r *RAID6Controller) Write(data []byte, offset int) error {
 	if offset < 0 {
 		return fmt.Errorf("write offset must be non-negative")
 	}
+	if failed := failedDisks(r.disks); len(failed) > r.encoderExtension.ParityShards() {
+		return fmt.Errorf("RAID6: too many failed disks (%v) to write", failed)
+	}
 
 	bytesPerFullStripe := r.stripeSz * r.dataShards()
 
@@ -106,7 +109,9 @@ func (r *RAID6Controller) writeStripe(stripeIdx, offsetInStripe int, data []byte
 		return fmt.Errorf("RAID6: failed to encode shards for stripe %d: %w", stripeIdx, err)
 	}
 	for d, disk := range r.disks {
-		disk.Data[stripeIdx] = shards[d]
+		if !disk.failed { // a failed disk's shard is still covered by the others
+			disk.Data[stripeIdx] = shards[d]
+		}
 	}
 
 	logrus.Debugf("[RAID6] stripe %d written - parity: %v", stripeIdx, shards[r.dataShards():])
@@ -152,9 +157,7 @@ func (r *RAID6Controller) Read(start, length int) ([]byte, error) {
 
 	maxWrittenLogicalStripeIdx := -1
 	for _, disk := range r.disks {
-		if len(disk.Data)-1 > maxWrittenLogicalStripeIdx {
-			maxWrittenLogicalStripeIdx = len(disk.Data) - 1
-		}
+		maxWrittenLogicalStripeIdx = max(maxWrittenLogicalStripeIdx, disk.rows-1)
 	}
 
 	if maxWrittenLogicalStripeIdx == -1 {
@@ -225,7 +228,7 @@ func (r *RAID6Controller) ClearDisk(index int) error {
 		return fmt.Errorf("disk index %d out of bounds for %d disks", index, len(r.disks))
 	}
 
-	r.disks[index].Data = [][]byte{} // Clear the data to simulate failure
+	r.disks[index].fail()
 	logrus.Infof("Disk %d has been cleared (simulating failure).", index)
 	return nil
 }
