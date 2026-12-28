@@ -1,0 +1,4 @@
+/bin/
+/raid_simulator
+/log/*
+!/log/.gitkeep

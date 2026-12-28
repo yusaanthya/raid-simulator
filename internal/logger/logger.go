@@ -1,0 +1,34 @@
+package logger
+
+import (
+	"io"
+	"os"
+	"strings"
+
+	"github.com/sirupsen/logrus"
+	"github.com/yusaanthya/raid-simulator/internal/config"
+)
+
+func InitLogger(level string) error {
+	file, _ := os.OpenFile(config.LogFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	mw := io.MultiWriter(os.Stdout, file)
+	logrus.SetOutput(mw)
+
+	if err := setLevel(level); err != nil {
+		return err
+	}
+	logrus.SetFormatter(&logrus.TextFormatter{
+		FullTimestamp: true,
+	})
+	return nil
+}
+
+func setLevel(level string) error {
+	lvl, err := logrus.ParseLevel(strings.ToLower(level))
+	if err != nil {
+		return err
+	}
+
+	logrus.SetLevel(lvl)
+	return nil
+}
