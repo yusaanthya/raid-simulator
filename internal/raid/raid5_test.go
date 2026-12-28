@@ -294,7 +294,7 @@ func TestRAID5_Read_MultipleDiskFailures(t *testing.T) {
 
 		readData, readErr := ctrl.Read(0, 8)
 		assert.NotNil(t, readErr)
-		assert.Contains(t, readErr.Error(), "too many missing shards", "Should return error for too many missing shards")
+		assert.Contains(t, readErr.Error(), "multiple disk failures", "Should return error for more than one failed disk")
 		assert.Empty(t, readData)
 	})
 }
