@@ -78,8 +78,39 @@ func TestDegradedWrite_KeepsData(t *testing.T) {
 	}
 }
 
-// With more failures than the level tolerates, a write must be refused and must
-// not make the lost data look readable again.
+// snapshot copies the state of every disk in the array.
+func snapshot(t *testing.T, r RAIDController) []Disk {
+	var disks []*Disk
+	switch c := r.(type) {
+	case *RAID0Controller:
+		disks = c.disks
+	case *RAID1Controller:
+		disks = c.disks
+	case *RAID10Controller:
+		for _, mirror := range c.mirrors {
+			disks = append(disks, mirror...)
+		}
+	case *RAID5Controller:
+		disks = c.disks
+	case *RAID6Controller:
+		disks = c.disks
+	default:
+		t.Fatalf("unknown controller %T", r)
+	}
+
+	state := make([]Disk, len(disks))
+	for i, disk := range disks {
+		state[i] = *disk
+		state[i].Data = make([][]byte, len(disk.Data))
+		for row, chunk := range disk.Data {
+			state[i].Data[row] = append([]byte{}, chunk...)
+		}
+	}
+	return state
+}
+
+// With more failures than the level tolerates, a write must be refused, must
+// change nothing and must not make the lost data look readable again.
 func TestWrite_RefusedBeyondFaultTolerance(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -88,7 +119,8 @@ func TestWrite_RefusedBeyondFaultTolerance(t *testing.T) {
 	}{
 		{"RAID0", newRAID0, []int{1}},
 		{"RAID1", newRAID1, []int{0, 1}},
-		{"RAID10", newRAID10, []int{2, 3}},
+		{"RAID10FirstPair", newRAID10, []int{0, 1}},
+		{"RAID10SecondPair", newRAID10, []int{2, 3}},
 		{"RAID5", newRAID5, []int{0, 1}},
 		{"RAID6", newRAID6, []int{0, 1, 2}},
 	}
@@ -100,9 +132,12 @@ func TestWrite_RefusedBeyondFaultTolerance(t *testing.T) {
 			for _, d := range tt.failed {
 				assert.NoError(t, r.ClearDisk(d))
 			}
+			before := snapshot(t, r)
 
-			assert.Error(t, r.Write([]byte("wxyz"), 0), "partial or single-row write")
+			assert.Error(t, r.Write([]byte("w"), 0), "partial write")
 			assert.Error(t, r.Write([]byte("abcdefghijkl"), 0), "full-stripe write")
+			assert.Error(t, r.Write([]byte("wxyz"), 40), "write past the end")
+			assert.Equal(t, before, snapshot(t, r), "a refused write must change nothing")
 
 			got, err := r.Read(0, 12)
 			assert.Error(t, err)
@@ -152,6 +187,19 @@ func TestRead_GapBeforeSparseWrite(t *testing.T) {
 			got, err := r.Read(0, 16)
 			assert.NoError(t, err)
 			assert.Equal(t, append(make([]byte, 15), 'Z'), got)
+		})
+	}
+}
+
+func TestWrite_NegativeOffset(t *testing.T) {
+	arrays := map[string]func(t *testing.T) RAIDController{
+		"RAID0": newRAID0, "RAID1": newRAID1, "RAID10": newRAID10,
+	}
+
+	for name, newArray := range arrays {
+		t.Run(name, func(t *testing.T) {
+			// Smaller than a chunk, so that the division rounds it to chunk 0.
+			assert.EqualError(t, newArray(t).Write([]byte("A"), -1), "write offset must be non-negative")
 		})
 	}
 }
