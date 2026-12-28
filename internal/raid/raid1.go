@@ -41,6 +41,9 @@ func (r *RAID1Controller) Write(data []byte, offset int) error {
 	if offset < 0 {
 		return fmt.Errorf("write offset must be non-negative")
 	}
+	if len(failedDisks(r.disks)) == len(r.disks) {
+		return fmt.Errorf("RAID1: cannot write, every mirror has failed")
+	}
 
 	currentLogicalByteOffset := offset
 	dataToWriteIndex := 0
@@ -52,15 +55,16 @@ func (r *RAID1Controller) Write(data []byte, offset int) error {
 		bytesToCopy := 0
 		// For each disk (mirror)
 		for _, disk := range r.disks {
-			for currentAbsoluteChunkIdx >= len(disk.Data) {
-				disk.Data = append(disk.Data, make([]byte, r.stripeSz))
-			}
+			disk.grow(currentAbsoluteChunkIdx+1, r.stripeSz)
 
 			bytesToCopy = r.stripeSz - offsetInChunk
 			if bytesToCopy > (len(data) - dataToWriteIndex) {
 				bytesToCopy = len(data) - dataToWriteIndex
 			}
 
+			if disk.failed {
+				continue
+			}
 			targetChunk := disk.Data[currentAbsoluteChunkIdx]
 			if targetChunk == nil || len(targetChunk) != r.stripeSz {
 				return fmt.Errorf("RAID1 internal error: chunk for disk %d, index %d is nil or malformed", disk.ID, currentAbsoluteChunkIdx)
@@ -89,9 +93,9 @@ func (r *RAID1Controller) Read(start, length int) ([]byte, error) {
 
 	maxWrittenLogicalOffset := -1
 	for _, disk := range r.disks {
-		if len(disk.Data) > 0 && disk.Data[0] != nil {
+		if disk.rows > 0 {
 			// Total data on this disk is (number of chunks) * stripeSz
-			currentDiskMaxOffset := len(disk.Data) * r.stripeSz
+			currentDiskMaxOffset := disk.rows * r.stripeSz
 			maxWrittenLogicalOffset = max(maxWrittenLogicalOffset, currentDiskMaxOffset)
 		}
 	}
@@ -159,7 +163,7 @@ func (r *RAID1Controller) ClearDisk(index int) error {
 	if index < 0 || index >= len(r.disks) {
 		return fmt.Errorf("invalid disk index: %d, out of bounds for %d disks", index, len(r.disks))
 	}
-	r.disks[index].Data = [][]byte{} // Clear the data to simulate failure
+	r.disks[index].fail()
 	logrus.Infof("[RAID1] Disk %d has been cleared (simulating failure).", index)
 	return nil
 }

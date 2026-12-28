@@ -51,6 +51,11 @@ func (r *RAID10Controller) Write(data []byte, offset int) error {
 	if offset < 0 {
 		return fmt.Errorf("write offset must be non-negative")
 	}
+	for i, mirror := range r.mirrors {
+		if len(failedDisks(mirror)) == len(mirror) {
+			return fmt.Errorf("RAID10: cannot write, both disks of mirror pair %d have failed", i)
+		}
+	}
 
 	currentLogicalByteOffset := offset
 	dataToWriteIndex := 0
@@ -60,13 +65,12 @@ func (r *RAID10Controller) Write(data []byte, offset int) error {
 		mirrorIndex := currentAbsoluteStripeIdx % len(r.mirrors)
 		chunkIndexInMirrorPair := currentAbsoluteStripeIdx / len(r.mirrors)
 
-		primaryDisk := r.mirrors[mirrorIndex][0]
-		backupDisk := r.mirrors[mirrorIndex][1]
-
-		// Ensure disks have enough pre-allocated chunks
-		for chunkIndexInMirrorPair >= len(primaryDisk.Data) {
-			primaryDisk.Data = append(primaryDisk.Data, make([]byte, r.stripeSz))
-			backupDisk.Data = append(backupDisk.Data, make([]byte, r.stripeSz)) // Mirror also needs a new chunk
+		// Extend every disk, not just the target pair, so that a chunk that was
+		// never written reads as zeros instead of looking like a failed pair.
+		for _, mirror := range r.mirrors {
+			for _, disk := range mirror {
+				disk.grow(chunkIndexInMirrorPair+1, r.stripeSz)
+			}
 		}
 
 		// Determine how much data to write into the current chunk
@@ -76,17 +80,12 @@ func (r *RAID10Controller) Write(data []byte, offset int) error {
 			bytesToCopy = len(data) - dataToWriteIndex
 		}
 
-		// Perform Read-Modify-Write (if needed) and copy data to both mirrored disks
-		targetChunkPrimary := primaryDisk.Data[chunkIndexInMirrorPair]
-		targetChunkBackup := backupDisk.Data[chunkIndexInMirrorPair]
-
-		if targetChunkPrimary == nil || len(targetChunkPrimary) != r.stripeSz ||
-			targetChunkBackup == nil || len(targetChunkBackup) != r.stripeSz {
-			return fmt.Errorf("RAID10 internal error: mirrored chunks for mirror pair %d, stripe %d are nil or malformed", mirrorIndex, chunkIndexInMirrorPair)
+		// Copy the data to every healthy disk of the mirror pair
+		for _, disk := range r.mirrors[mirrorIndex] {
+			if !disk.failed {
+				copy(disk.Data[chunkIndexInMirrorPair][offsetInStripeChunk:], data[dataToWriteIndex:dataToWriteIndex+bytesToCopy])
+			}
 		}
-
-		copy(targetChunkPrimary[offsetInStripeChunk:offsetInStripeChunk+bytesToCopy], data[dataToWriteIndex:dataToWriteIndex+bytesToCopy])
-		copy(targetChunkBackup[offsetInStripeChunk:offsetInStripeChunk+bytesToCopy], data[dataToWriteIndex:dataToWriteIndex+bytesToCopy])
 
 		currentLogicalByteOffset += bytesToCopy
 		dataToWriteIndex += bytesToCopy
@@ -118,9 +117,7 @@ func (r *RAID10Controller) Read(start, length int) ([]byte, error) {
 			// This accounts for one disk in the pair failing, but the other still holding the data.
 			chunksInThisPair := 0
 			for _, disk := range mirror {
-				if len(disk.Data) > chunksInThisPair {
-					chunksInThisPair = len(disk.Data)
-				}
+				chunksInThisPair = max(chunksInThisPair, disk.rows)
 			}
 
 			if chunksInThisPair > 0 {
@@ -207,7 +204,7 @@ func (r *RAID10Controller) ClearDisk(index int) error {
 	for _, mirror := range r.mirrors {
 		for _, disk := range mirror {
 			if disk.ID == index {
-				disk.Data = [][]byte{} // Clear the data to simulate failure
+				disk.fail()
 				found = true
 				logrus.Infof("[RAID10] Disk %d has been cleared (simulating failure).", index)
 				break

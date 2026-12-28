@@ -20,18 +20,43 @@ var (
 type Disk struct {
 	ID   int
 	Data [][]byte // keep the data structure as [][]byte to simulate unit stripe/block
+
+	// failed stays set once the disk is lost. Without it, a disk refilled by a
+	// later write would look healthy while its older chunks are gone.
+	failed bool
+	// rows counts the chunks the disk should hold, including while it is failed.
+	rows int
 }
 
-// grow appends zeroed chunks until the disk holds the given number of rows.
+// grow extends the disk to the given number of rows with zeroed chunks. A failed
+// disk only records the new size.
 func (d *Disk) grow(rows, chunkSz int) {
-	for len(d.Data) < rows {
+	d.rows = max(d.rows, rows)
+	for !d.failed && len(d.Data) < rows {
 		d.Data = append(d.Data, make([]byte, chunkSz))
 	}
 }
 
+// fail marks the disk as failed and drops its data.
+func (d *Disk) fail() {
+	d.failed = true
+	d.Data = [][]byte{}
+}
+
+// failedDisks returns the IDs of the failed disks.
+func failedDisks(disks []*Disk) []int {
+	var failed []int
+	for _, disk := range disks {
+		if disk.failed {
+			failed = append(failed, disk.ID)
+		}
+	}
+	return failed
+}
+
 // chunk returns the chunk stored at row, or nil if the disk does not have it.
 func (d *Disk) chunk(row int) []byte {
-	if row >= len(d.Data) || len(d.Data[row]) == 0 {
+	if d.failed || row >= len(d.Data) {
 		return nil
 	}
 	return d.Data[row]

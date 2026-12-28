@@ -55,6 +55,9 @@ func (r *RAID5Controller) Write(data []byte, offset int) error {
 	if offset < 0 {
 		return fmt.Errorf("write offset must be non-negative")
 	}
+	if failed := failedDisks(r.disks); len(failed) > 1 {
+		return fmt.Errorf("RAID5: too many failed disks (%v) to write", failed)
+	}
 
 	bytesPerFullStripe := r.stripeSz * r.dataShards()
 
@@ -100,9 +103,13 @@ func (r *RAID5Controller) writeStripe(stripeIdx, offsetInStripe int, data []byte
 		next += r.stripeSz
 
 		xorInto(parity, chunk)
-		disk.Data[stripeIdx] = chunk
+		if !disk.failed { // a failed disk's chunk is still covered by the parity
+			disk.Data[stripeIdx] = chunk
+		}
 	}
-	r.disks[parityDiskIdx].Data[stripeIdx] = parity
+	if disk := r.disks[parityDiskIdx]; !disk.failed {
+		disk.Data[stripeIdx] = parity
+	}
 
 	logrus.Debugf("[RAID5] stripe %d written - parityDisk: %d, parity: %v", stripeIdx, parityDiskIdx, parity)
 	return nil
@@ -165,9 +172,7 @@ func (r *RAID5Controller) Read(start, length int) ([]byte, error) {
 	// This should not be limited by a single failed disk's zero length, as data can be reconstructed.
 	maxWrittenLogicalStripeIdx := -1
 	for _, disk := range r.disks {
-		if len(disk.Data)-1 > maxWrittenLogicalStripeIdx {
-			maxWrittenLogicalStripeIdx = len(disk.Data) - 1
-		}
+		maxWrittenLogicalStripeIdx = max(maxWrittenLogicalStripeIdx, disk.rows-1)
 	}
 
 	// If maxWrittenLogicalStripeIdx is still -1, it means no data has been written at all.
@@ -242,7 +247,7 @@ func (r *RAID5Controller) ClearDisk(index int) error {
 		return fmt.Errorf("disk index %d out of bounds for %d disks", index, len(r.disks))
 	}
 
-	r.disks[index].Data = [][]byte{}
+	r.disks[index].fail()
 	logrus.Infof("Disk %d has been cleared (simulating failure).", index)
 	return nil
 }
