@@ -53,154 +53,83 @@ func NewRAID6Controller(diskCount, stripeSz int) (*RAID6Controller, error) {
 	}, nil
 }
 
-// Write writes data to the RAID6 array.
-// The `offset` parameter specifies the logical byte offset at which to start writing.
+// dataShards returns the number of data chunks in each stripe.
+func (r *RAID6Controller) dataShards() int {
+	return r.encoderExtension.DataShards()
+}
+
+// Write writes data starting at the logical byte offset. It splits the input at
+// stripe boundaries, so neither the offset nor the length has to be aligned.
 func (r *RAID6Controller) Write(data []byte, offset int) error {
-	if len(r.disks) < 4 {
-		return fmt.Errorf("RAID6 requires at least 4 disks, got %d", len(r.disks))
-	}
-	if r.stripeSz <= 0 {
-		return fmt.Errorf("stripe size (chunk unit size) must be greater than 0")
+	if offset < 0 {
+		return fmt.Errorf("write offset must be non-negative")
 	}
 
-	numDisks := len(r.disks)
-	numDataShards := r.encoderExtension.DataShards()
-	numParityShards := r.encoderExtension.ParityShards() // Should be 2
+	bytesPerFullStripe := r.stripeSz * r.dataShards()
 
-	bytesPerFullStripe := r.stripeSz * numDataShards
+	for written := 0; written < len(data); {
+		stripeIdx := (offset + written) / bytesPerFullStripe
+		offsetInStripe := (offset + written) % bytesPerFullStripe
+		n := min(bytesPerFullStripe-offsetInStripe, len(data)-written)
 
-	fullStripesCount := len(data) / bytesPerFullStripe
-	remainingBytes := len(data) % bytesPerFullStripe
-
-	currentDataOffsetInInput := 0
-
-	// Iterate through each full RAID6 stripe that can be formed from the input data
-	for i := 0; i < fullStripesCount; i++ {
-		currentAbsoluteStripeIdx := (offset / bytesPerFullStripe) + i
-
-		stripeData := data[currentDataOffsetInInput : currentDataOffsetInInput+bytesPerFullStripe]
-
-		encodedShards, err := rsutil.EncodeStripeShards(stripeData, r.stripeSz, r.encoder, numDataShards, numParityShards)
-		if err != nil {
-			return fmt.Errorf("RAID6: failed to encode shards for stripe %d: %w", currentAbsoluteStripeIdx, err)
+		if err := r.writeStripe(stripeIdx, offsetInStripe, data[written:written+n]); err != nil {
+			return err
 		}
-
-		// Write the encoded shards (containing data and parity) to the disks
-		// RAID6 uses a fixed parity disk strategy for this implementation.
-		// TODO: Currently, parity rotation is not implemented here. For future expansion,
-		// refer to "Diagonal Parity RAID6" or "RAID 6 P-Q matrix methods" for dynamic parity placement.
-		logicalDataShardCounter := 0 // Track the logical data shard index in encodedShards
-		for d := 0; d < numDisks; d++ {
-			for currentAbsoluteStripeIdx >= len(r.disks[d].Data) {
-				r.disks[d].Data = append(r.disks[d].Data, make([]byte, r.stripeSz))
-			}
-
-			if d == numDisks-2 { // The second to last disk stores the first parity (P)
-				r.disks[d].Data[currentAbsoluteStripeIdx] = encodedShards[numDataShards] // Logical Parity0
-			} else if d == numDisks-1 { // The last disk stores the second parity (Q)
-				r.disks[d].Data[currentAbsoluteStripeIdx] = encodedShards[numDataShards+1] // Logical Parity1
-			} else { // This is a data disk (0 to numDataShards-1)
-				r.disks[d].Data[currentAbsoluteStripeIdx] = encodedShards[logicalDataShardCounter]
-				logicalDataShardCounter++
-			}
-		}
-
-		logrus.Debugf("[RAID6] stripe %d (absolute) - data bytes %d-%d (input data) - Parity0: %v, Parity1: %v",
-			currentAbsoluteStripeIdx, currentDataOffsetInInput, currentDataOffsetInInput+bytesPerFullStripe-1, encodedShards[numDataShards], encodedShards[numDataShards+1])
-
-		currentDataOffsetInInput += bytesPerFullStripe
+		written += n
 	}
-
-	if remainingBytes > 0 {
-		absolutePartialStripeIndex := (offset + (fullStripesCount * bytesPerFullStripe)) / bytesPerFullStripe
-
-		return r.handlePartialWrite(data, currentDataOffsetInInput, remainingBytes, absolutePartialStripeIndex, offset)
-	}
-
 	return nil
 }
 
-// handlePartialWrite performs a Read-Modify-Write operation for partial data that does not form a full RAID6 stripe.
-func (r *RAID6Controller) handlePartialWrite(data []byte, partialDataOffsetInInput int, remainingBytes int, targetStripeIndex int, originalWriteOffset int) error {
-	logrus.Debugf("[RAID6] Handling partial write of %d bytes using Read-Modify-Write for absolute stripe index %d.", remainingBytes, targetStripeIndex)
+// writeStripe writes data that fits inside one stripe. A partial write is a
+// read-modify-write: the rest of the stripe is read back first, because the new
+// parity covers every data chunk.
+//
+// Shard i is stored on disk i, so the last two disks always hold the parity.
+// TODO: rotate the parity disks, as RAID5 does.
+func (r *RAID6Controller) writeStripe(stripeIdx, offsetInStripe int, data []byte) error {
+	for _, disk := range r.disks {
+		disk.grow(stripeIdx+1, r.stripeSz)
+	}
 
-	numDisks := len(r.disks)
-	numDataShards := r.encoderExtension.DataShards()
-	numParityShards := r.encoderExtension.ParityShards() // Should be 2
-	bytesPerFullStripe := r.stripeSz * numDataShards
-
-	// Ensure that all disks have enough space in their Data slice to handle the new stripe write
-	for d := 0; d < numDisks; d++ {
-		for targetStripeIndex >= len(r.disks[d].Data) {
-			r.disks[d].Data = append(r.disks[d].Data, make([]byte, r.stripeSz))
+	stripe := make([]byte, r.stripeSz*r.dataShards())
+	if len(data) < len(stripe) {
+		current, err := r.readStripe(stripeIdx)
+		if err != nil {
+			return err
 		}
+		stripe = current
 	}
+	copy(stripe[offsetInStripe:], data)
 
-	// 1. Read all affected stripe shards (in physical disk order)
-	physicalShards := make([][]byte, numDisks)
-
-	for d := 0; d < numDisks; d++ {
-		if targetStripeIndex < len(r.disks[d].Data) && r.disks[d].Data[targetStripeIndex] != nil && len(r.disks[d].Data[targetStripeIndex]) > 0 {
-			chunkCopy := make([]byte, r.stripeSz)
-			copy(chunkCopy, r.disks[d].Data[targetStripeIndex])
-			physicalShards[d] = chunkCopy
-		} else {
-			physicalShards[d] = nil // Mark as missing (reedsolomon library requires nil)
-			logrus.Debugf("Disk %d considered failed for stripe %d during RMW read.", d, targetStripeIndex)
-		}
-	}
-
-	// 2. Prepare shards in the order required by the reedsolomon library (logical order)
-	// The RS library expects the order: [Data0, ..., DataN-1, Parity0, Parity1]
-	// TODO: Currently, parity rotation is not implemented here. For future expansion,
-	// refer to "Diagonal Parity RAID6" or "RAID 6 P-Q matrix methods" for dynamic parity placement.
-	rsShards := make([][]byte, numDataShards+numParityShards)
-	for i := 0; i < numDataShards; i++ {
-		rsShards[i] = physicalShards[i] // Data shards directly map to physical disks 0 to numDataShards-1
-	}
-	rsShards[numDataShards] = physicalShards[numDisks-2]   // Parity0 (P) comes from the second to last disk
-	rsShards[numDataShards+1] = physicalShards[numDisks-1] // Parity1 (Q) comes from the last disk
-
-	// 3. Attempt to reconstruct missing shards using rsutil.ReconstructStripeShards
-	// RAID6 can tolerate 2 failures
-	err := rsutil.ReconstructStripeShards(rsShards, r.encoder, numParityShards)
+	shards, err := rsutil.EncodeStripeShards(stripe, r.stripeSz, r.encoder, r.dataShards(), r.encoderExtension.ParityShards())
 	if err != nil {
-		return fmt.Errorf("RAID6: failed to reconstruct shards in stripe %d for RMW: %w", targetStripeIndex, err)
+		return fmt.Errorf("RAID6: failed to encode shards for stripe %d: %w", stripeIdx, err)
+	}
+	for d, disk := range r.disks {
+		disk.Data[stripeIdx] = shards[d]
 	}
 
-	// 4. Assemble a complete logical stripe buffer (extracted from reconstructed data shards) and overlay new partial data
-	fullLogicalStripeBuffer := make([]byte, bytesPerFullStripe)
-	for i := 0; i < numDataShards; i++ {
-		copy(fullLogicalStripeBuffer[i*r.stripeSz:(i+1)*r.stripeSz], rsShards[i])
-	}
-
-	startOffsetInTargetStripe := (originalWriteOffset + partialDataOffsetInInput) % bytesPerFullStripe
-
-	copy(fullLogicalStripeBuffer[startOffsetInTargetStripe:startOffsetInTargetStripe+remainingBytes], data[partialDataOffsetInInput:partialDataOffsetInInput+remainingBytes])
-
-	// 5. Recompute parity checksums based on the updated logical stripe buffer
-	// newShards will contain new data blocks (newShards[0]...newShards[numDataShards-1])
-	// and new parity blocks (newShards[numDataShards] and newShards[numDataShards+1])
-	newShards, err := rsutil.EncodeStripeShards(fullLogicalStripeBuffer, r.stripeSz, r.encoder, numDataShards, numParityShards)
-	if err != nil {
-		return fmt.Errorf("RAID6: failed to re-encode shards for stripe %d during RMW: %w", targetStripeIndex, err)
-	}
-
-	// 6. Write the updated shards (data and parity) back to the corresponding physical disks
-	logicalDataShardCounter := 0
-	for d := 0; d < numDisks; d++ {
-		if d == numDisks-2 { // P shard written to the second to last disk
-			r.disks[d].Data[targetStripeIndex] = newShards[numDataShards]
-		} else if d == numDisks-1 { // Q shard written to the last disk
-			r.disks[d].Data[targetStripeIndex] = newShards[numDataShards+1]
-		} else { // Data shards written to data disks
-			r.disks[d].Data[targetStripeIndex] = newShards[logicalDataShardCounter]
-			logicalDataShardCounter++
-		}
-	}
-
-	logrus.Debugf("[RAID6] Partial write handled for stripe %d. New Parity0: %v, New Parity1: %v", targetStripeIndex, newShards[numDataShards], newShards[numDataShards+1])
+	logrus.Debugf("[RAID6] stripe %d written - parity: %v", stripeIdx, shards[r.dataShards():])
 	return nil
+}
+
+// readStripe returns the logical data of one stripe, reconstructing up to two
+// missing shards.
+func (r *RAID6Controller) readStripe(stripeIdx int) ([]byte, error) {
+	shards := make([][]byte, len(r.disks))
+	for d, disk := range r.disks {
+		shards[d] = disk.chunk(stripeIdx) // nil marks a missing shard for the reedsolomon library
+	}
+
+	if err := rsutil.ReconstructStripeShards(shards, r.encoder, r.encoderExtension.ParityShards()); err != nil {
+		return nil, fmt.Errorf("RAID6: failed to reconstruct data for stripe %d: %w", stripeIdx, err)
+	}
+
+	stripe := make([]byte, 0, r.stripeSz*r.dataShards())
+	for _, shard := range shards[:r.dataShards()] {
+		stripe = append(stripe, shard...)
+	}
+	return stripe, nil
 }
 
 func (r *RAID6Controller) Read(start, length int) ([]byte, error) {
@@ -215,10 +144,7 @@ func (r *RAID6Controller) Read(start, length int) ([]byte, error) {
 		return nil, fmt.Errorf("stripe size (chunk unit unit size) must be greater than 0")
 	}
 
-	numDisks := len(r.disks)
-	numDataShards := r.encoderExtension.DataShards()
-	numParityShards := r.encoderExtension.ParityShards() // Should be 2
-	bytesPerFullStripe := r.stripeSz * numDataShards
+	bytesPerFullStripe := r.stripeSz * r.dataShards()
 
 	if bytesPerFullStripe == 0 {
 		return nil, fmt.Errorf("invalid RAID6 configuration: bytes per full stripe is zero (check stripeSz or diskCount)")
@@ -258,44 +184,9 @@ func (r *RAID6Controller) Read(start, length int) ([]byte, error) {
 
 	result := make([]byte, 0, length)
 	for currentStripeIdx := startStripeIdx; currentStripeIdx <= endStripeIdx; currentStripeIdx++ {
-		// 1. Collect shards from disks (in physical disk order)
-		physicalShards := make([][]byte, numDisks) // Shards arranged by physical disk index
-
-		for d := 0; d < numDisks; d++ {
-			if currentStripeIdx >= len(r.disks[d].Data) || r.disks[d].Data[currentStripeIdx] == nil || len(r.disks[d].Data[currentStripeIdx]) == 0 {
-				physicalShards[d] = nil // Mark as missing
-				logrus.Debugf("Disk %d considered failed for stripe %d during read.", d, currentStripeIdx)
-			} else {
-				chunkCopy := make([]byte, r.stripeSz)
-				copy(chunkCopy, r.disks[d].Data[currentStripeIdx])
-				physicalShards[d] = chunkCopy
-			}
-		}
-
-		// 2. Prepare shards in the order required by the reedsolomon library (logical order)
-		// The RS library expects the order: [Data0, ..., DataN-1, Parity0, Parity1]
-		// TODO: Currently, parity rotation is not implemented here. For future expansion,
-		// refer to "Diagonal Parity RAID6" or "RAID 6 P-Q matrix methods" for dynamic parity placement.
-		rsShards := make([][]byte, numDataShards+numParityShards)
-		for i := 0; i < numDataShards; i++ {
-			rsShards[i] = physicalShards[i]
-		}
-		rsShards[numDataShards] = physicalShards[numDisks-2]   // Parity0 (P) comes from the second to last disk
-		rsShards[numDataShards+1] = physicalShards[numDisks-1] // Parity1 (Q) comes from the last disk
-
-		// 3. Use rsutil.ReconstructStripeShards to handle failures. RAID6 can tolerate 2 failures.
-		err := rsutil.ReconstructStripeShards(rsShards, r.encoder, numParityShards)
+		currentStripeLogicalData, err := r.readStripe(currentStripeIdx)
 		if err != nil {
-			return nil, fmt.Errorf("RAID6: failed to reconstruct data for stripe %d: %w", currentStripeIdx, err)
-		}
-
-		// 4. Assemble logical data (extract data chunks from reconstructed rsShards)
-		currentStripeLogicalData := make([]byte, 0, bytesPerFullStripe)
-		for i := 0; i < numDataShards; i++ {
-			if rsShards[i] == nil || len(rsShards[i]) != r.stripeSz {
-				return nil, fmt.Errorf("RAID6 internal error: logical data shard %d for stripe %d is nil or malformed after reconstruction", i, currentStripeIdx)
-			}
-			currentStripeLogicalData = append(currentStripeLogicalData, rsShards[i]...)
+			return nil, err
 		}
 
 		startCopyOffset := 0

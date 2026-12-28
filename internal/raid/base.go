@@ -22,12 +22,35 @@ type Disk struct {
 	Data [][]byte // keep the data structure as [][]byte to simulate unit stripe/block
 }
 
+// grow appends zeroed chunks until the disk holds the given number of rows.
+func (d *Disk) grow(rows, chunkSz int) {
+	for len(d.Data) < rows {
+		d.Data = append(d.Data, make([]byte, chunkSz))
+	}
+}
+
+// chunk returns the chunk stored at row, or nil if the disk does not have it.
+func (d *Disk) chunk(row int) []byte {
+	if row >= len(d.Data) || len(d.Data[row]) == 0 {
+		return nil
+	}
+	return d.Data[row]
+}
+
 // Base RAIDController
 type RAIDController interface {
-	Write(data []byte) error
+	Write(data []byte, offset int) error
 	Read(start, length int) ([]byte, error)
 	ClearDisk(index int) error
 }
+
+var (
+	_ RAIDController = (*RAID0Controller)(nil)
+	_ RAIDController = (*RAID1Controller)(nil)
+	_ RAIDController = (*RAID10Controller)(nil)
+	_ RAIDController = (*RAID5Controller)(nil)
+	_ RAIDController = (*RAID6Controller)(nil)
+)
 
 func RunRAIDSimulation(raidType RaidType, input string) {
 	switch raidType {
